@@ -14,7 +14,9 @@ class ConfigLoaderTest {
     void loadFallsBackToPlaceholderDefaultsWhenNoEnvOrDotEnvFileIsPresent() {
         WeirConfig config = ConfigLoader.load(Path.of("nonexistent.env"));
 
-        assertNotNull(config.dbConnectionString());
+        assertNotNull(config.sourceDbUrl());
+        assertNotNull(config.sourceDbUser());
+        assertNotNull(config.sourceDbPassword());
         assertNotNull(config.kafkaBootstrapServers());
     }
 
@@ -24,13 +26,17 @@ class ConfigLoaderTest {
         try {
             Files.writeString(dotEnv, """
                     # comment line
-                    DB_CONNECTION_STRING=jdbc:postgresql://db:5432/testdb
+                    SOURCE_DB_CONNECTION_STRING=jdbc:postgresql://db:5432/testdb
+                    SOURCE_DB_USER=testuser
+                    SOURCE_DB_PASSWORD=testpass
                     KAFKA_BOOTSTRAP_SERVERS=broker:9092
                     """);
 
             WeirConfig config = ConfigLoader.load(dotEnv);
 
-            assertEquals("jdbc:postgresql://db:5432/testdb", config.dbConnectionString());
+            assertEquals("jdbc:postgresql://db:5432/testdb", config.sourceDbUrl());
+            assertEquals("testuser", config.sourceDbUser());
+            assertEquals("testpass", config.sourceDbPassword());
             assertEquals("broker:9092", config.kafkaBootstrapServers());
         } finally {
             Files.deleteIfExists(dotEnv);

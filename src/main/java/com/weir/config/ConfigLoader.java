@@ -18,33 +18,44 @@ public final class ConfigLoader {
 
     private static final Logger log = LoggerFactory.getLogger(ConfigLoader.class);
 
-    private static final String DB_CONNECTION_STRING_KEY = "DB_CONNECTION_STRING";
+    private static final String SOURCE_DB_CONNECTION_STRING_KEY = "SOURCE_DB_CONNECTION_STRING";
+    private static final String SOURCE_DB_USER_KEY = "SOURCE_DB_USER";
+    private static final String SOURCE_DB_PASSWORD_KEY = "SOURCE_DB_PASSWORD";
     private static final String KAFKA_BOOTSTRAP_SERVERS_KEY = "KAFKA_BOOTSTRAP_SERVERS";
 
-    private static final String DEFAULT_DB_CONNECTION_STRING =
-            "jdbc:postgresql://localhost:5432/weir";
+    private static final String DEFAULT_SOURCE_DB_CONNECTION_STRING =
+            "jdbc:postgresql://localhost:5434/weir";
+    private static final String DEFAULT_SOURCE_DB_USER = "weir";
+    private static final String DEFAULT_SOURCE_DB_PASSWORD = "weir";
     private static final String DEFAULT_KAFKA_BOOTSTRAP_SERVERS = "localhost:9092";
 
     private ConfigLoader() {
     }
 
     public static WeirConfig load() {
+        System.out.println("Loading configuration " + Path.of(".env"));
         return load(Path.of(".env"));
     }
 
     public static WeirConfig load(Path dotEnvPath) {
         Map<String, String> dotEnv = readDotEnv(dotEnvPath);
+        System.out.println("Loaded .env values: " + dotEnv);
 
-        String dbConnectionString = resolve(
-                DB_CONNECTION_STRING_KEY, dotEnv, DEFAULT_DB_CONNECTION_STRING);
+        String sourceDbUrl = resolve(
+                SOURCE_DB_CONNECTION_STRING_KEY, dotEnv, DEFAULT_SOURCE_DB_CONNECTION_STRING);
+        String sourceDbUser = resolve(
+                SOURCE_DB_USER_KEY, dotEnv, DEFAULT_SOURCE_DB_USER);
+        String sourceDbPassword = resolve(
+                SOURCE_DB_PASSWORD_KEY, dotEnv, DEFAULT_SOURCE_DB_PASSWORD);
         String kafkaBootstrapServers = resolve(
                 KAFKA_BOOTSTRAP_SERVERS_KEY, dotEnv, DEFAULT_KAFKA_BOOTSTRAP_SERVERS);
 
-        return new WeirConfig(dbConnectionString, kafkaBootstrapServers);
+        return new WeirConfig(sourceDbUrl, sourceDbUser, sourceDbPassword, kafkaBootstrapServers);
     }
 
     private static String resolve(String key, Map<String, String> dotEnv, String defaultValue) {
         String fromEnv = System.getenv(key);
+        System.out.println("Resolving " + key + ": fromEnv=" + fromEnv + ", fromDotEnv=" + dotEnv.get(key) + ", defaultValue=" + defaultValue);
         if (fromEnv != null && !fromEnv.isBlank()) {
             return fromEnv;
         }
