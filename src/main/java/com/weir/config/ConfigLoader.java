@@ -22,12 +22,14 @@ public final class ConfigLoader {
     private static final String SOURCE_DB_USER_KEY = "SOURCE_DB_USER";
     private static final String SOURCE_DB_PASSWORD_KEY = "SOURCE_DB_PASSWORD";
     private static final String KAFKA_BOOTSTRAP_SERVERS_KEY = "KAFKA_BOOTSTRAP_SERVERS";
+    private static final String SLOW_CONSUMER_MODE_KEY = "SLOW_CONSUMER_MODE";
 
     private static final String DEFAULT_SOURCE_DB_CONNECTION_STRING =
             "jdbc:postgresql://localhost:5434/weir";
     private static final String DEFAULT_SOURCE_DB_USER = "weir";
     private static final String DEFAULT_SOURCE_DB_PASSWORD = "weir";
     private static final String DEFAULT_KAFKA_BOOTSTRAP_SERVERS = "localhost:9092";
+    private static final String DEFAULT_SLOW_CONSUMER_MODE = "false";
 
     private ConfigLoader() {
     }
@@ -49,8 +51,10 @@ public final class ConfigLoader {
                 SOURCE_DB_PASSWORD_KEY, dotEnv, DEFAULT_SOURCE_DB_PASSWORD);
         String kafkaBootstrapServers = resolve(
                 KAFKA_BOOTSTRAP_SERVERS_KEY, dotEnv, DEFAULT_KAFKA_BOOTSTRAP_SERVERS);
+        boolean slowConsumerMode = Boolean.parseBoolean(
+                resolve(SLOW_CONSUMER_MODE_KEY, dotEnv, DEFAULT_SLOW_CONSUMER_MODE));
 
-        return new WeirConfig(sourceDbUrl, sourceDbUser, sourceDbPassword, kafkaBootstrapServers);
+        return new WeirConfig(sourceDbUrl, sourceDbUser, sourceDbPassword, kafkaBootstrapServers, slowConsumerMode);
     }
 
     private static String resolve(String key, Map<String, String> dotEnv, String defaultValue) {

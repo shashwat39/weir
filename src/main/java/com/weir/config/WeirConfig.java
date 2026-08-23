@@ -8,5 +8,6 @@ public record WeirConfig(
         String sourceDbUrl,
         String sourceDbUser,
         String sourceDbPassword,
-        String kafkaBootstrapServers) {
+        String kafkaBootstrapServers,
+        boolean slowConsumerMode) {
 }

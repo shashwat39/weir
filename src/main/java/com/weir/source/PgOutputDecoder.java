@@ -10,6 +10,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.postgresql.replication.LogSequenceNumber;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Decodes pgoutput logical replication messages (protocol version 1) into readable text.
@@ -17,6 +19,8 @@ import org.postgresql.replication.LogSequenceNumber;
  * {@link WalEvent}s using the Relation metadata cached from earlier Relation messages.
  */
 final class PgOutputDecoder {
+
+    private static final Logger log = LoggerFactory.getLogger(PgOutputDecoder.class);
 
     // https://www.postgresql.org/docs/current/catalog-pg-type.html - common built-in type OIDs.
     private static final Map<Integer, String> TYPE_NAMES = Map.ofEntries(
@@ -41,30 +45,56 @@ final class PgOutputDecoder {
 
     private final Map<Integer, RelationInfo> relations = new HashMap<>();
 
+    /** A decoded message: always a log-ready line, plus the {@link WalEvent} for row changes. */
+    record DecodedMessage(String logLine, WalEvent event) {
+    }
+
     /** Decodes one message and returns a human-readable line describing it. */
     String describe(ByteBuffer buffer, String lsn) {
+        return decode(buffer, lsn).logLine();
+    }
+
+    /**
+     * Decodes one message. For Insert/Update/Delete, {@link DecodedMessage#event()} carries the
+     * resulting {@link WalEvent} so the caller can enqueue it; for every other message type it's
+     * {@code null} since there's nothing to hand off downstream.
+     */
+    DecodedMessage decode(ByteBuffer buffer, String lsn) {
         char messageType = (char) buffer.get();
+        log.debug("=== pgoutput message === lsn={} type='{}' payloadBytes={}",
+                lsn, messageType, buffer.remaining());
         return switch (messageType) {
-            case 'B' -> describeBegin(buffer);
-            case 'C' -> describeCommit(buffer);
-            case 'R' -> describeRelation(buffer);
-            case 'I', 'U', 'D' -> formatWalEvent(decodeWalEvent(messageType, buffer, lsn));
-            default -> "unhandled message type: " + messageType;
+            case 'B' -> new DecodedMessage(describeBegin(buffer), null);
+            case 'C' -> new DecodedMessage(describeCommit(buffer), null);
+            case 'R' -> new DecodedMessage(describeRelation(buffer), null);
+            case 'I', 'U', 'D' -> {
+                WalEvent event = decodeWalEvent(messageType, buffer, lsn);
+                yield new DecodedMessage(formatWalEvent(event), event);
+            }
+            default -> {
+                log.warn("Unhandled message type '{}' payloadHex=[{}] lsn={}",
+                        messageType, hexPreview(buffer), lsn);
+                yield new DecodedMessage("unhandled message type: " + messageType, null);
+            }
         };
     }
 
     private String describeBegin(ByteBuffer buffer) {
         long finalLsn = buffer.getLong();
-        buffer.getLong(); // commit timestamp, unused for now
+        long commitTimestampMicros = buffer.getLong(); // unused for now
         int xid = buffer.getInt();
+        log.debug("BEGIN parsed: finalLsn={} commitTimestamp(micros)={} xid={}",
+                formatLsn(finalLsn), commitTimestampMicros, xid);
         return "BEGIN txn=" + xid + " lsn=" + formatLsn(finalLsn);
     }
 
     private String describeCommit(ByteBuffer buffer) {
-        buffer.get(); // flags, currently unused
+        byte flags = buffer.get();
         long commitLsn = buffer.getLong();
-        buffer.getLong(); // end LSN, unused for now
-        buffer.getLong(); // commit timestamp, unused for now
+        long endLsn = buffer.getLong();
+        long commitTimestampMicros = buffer.getLong();
+        log.debug("COMMIT parsed: flags={} commitLsn={} endLsn={} commitTimestamp(micros)={}",
+                flags, formatLsn(commitLsn), formatLsn(endLsn), commitTimestampMicros);
         return "COMMIT lsn=" + formatLsn(commitLsn);
     }
 
@@ -72,19 +102,25 @@ final class PgOutputDecoder {
         int relationId = buffer.getInt();
         String namespace = readCString(buffer);
         String relationName = readCString(buffer);
-        buffer.get(); // replica identity setting, unused for now
+        byte replicaIdentity = buffer.get();
         short columnCount = buffer.getShort();
+        log.debug("RELATION parsed: relationId={} schema={} name={} replicaIdentity='{}' columns={}",
+                relationId, namespace, relationName, (char) replicaIdentity, columnCount);
 
         List<ColumnInfo> columns = new ArrayList<>(columnCount);
         for (int i = 0; i < columnCount; i++) {
             boolean isKey = buffer.get() == 1; // column flags: 1 = part of the replica identity key
             String columnName = readCString(buffer);
             int typeOid = buffer.getInt();
-            buffer.getInt(); // type modifier, unused for now
+            int typeModifier = buffer.getInt(); // unused for now
+            log.debug("  column[{}] name={} typeOid={} ({}) typeModifier={} partOfReplicaIdentity={}",
+                    i, columnName, typeOid, typeName(typeOid), typeModifier, isKey);
             columns.add(new ColumnInfo(columnName, typeOid, isKey));
         }
 
         relations.put(relationId, new RelationInfo(namespace, relationName, columns));
+        log.debug("Cached relation metadata: relationId={} -> {}.{} ({} columns)",
+                relationId, namespace, relationName, columns.size());
 
         String columnDescription = columns.stream()
                 .map(column -> column.name() + ":" + typeName(column.typeOid()))
@@ -106,29 +142,39 @@ final class PgOutputDecoder {
         int relationId = buffer.getInt();
         RelationInfo relation = relations.get(relationId);
         if (relation == null) {
+            log.error("No cached Relation for relationId={} (cache currently holds: {})",
+                    relationId, relations.keySet());
             throw new IllegalStateException(
                     "Received row change for relation id " + relationId + " with no prior Relation message");
         }
         String table = relation.namespace() + "." + relation.name();
+        log.debug("Row change: relationId={} -> table={} operation='{}'", relationId, table, messageType);
 
         Map<String, Object> columns = Map.of();
         Map<String, Object> oldKey = null;
 
         switch (messageType) {
             case 'I' -> {
-                buffer.get(); // 'N', new tuple tag
+                byte newTupleTag = buffer.get();
+                log.debug("INSERT tuple tag='{}' (always 'N' = new tuple)", (char) newTupleTag);
                 columns = readTupleData(buffer, relation, false);
             }
             case 'U' -> {
-                byte tag = buffer.get(); // 'K', 'O', or 'N'
+                byte tag = buffer.get();
+                log.debug("UPDATE first tag='{}' ('K'=key changed, 'O'=REPLICA IDENTITY FULL, 'N'=new only)",
+                        (char) tag);
                 if (tag == 'K' || tag == 'O') {
+                    log.debug("UPDATE decoding old tuple first (keyOnly={})...", tag == 'K');
                     oldKey = readTupleData(buffer, relation, tag == 'K');
-                    buffer.get(); // 'N', new tuple tag
+                    byte newTupleTag = buffer.get();
+                    log.debug("UPDATE old tuple decoded ({} entries); now reading new tuple, tag='{}'",
+                            oldKey.size(), (char) newTupleTag);
                 }
                 columns = readTupleData(buffer, relation, false);
             }
             case 'D' -> {
-                byte tag = buffer.get(); // 'K' or 'O'
+                byte tag = buffer.get();
+                log.debug("DELETE old-tuple tag='{}' ('K'=key only, 'O'=full old row)", (char) tag);
                 oldKey = readTupleData(buffer, relation, tag == 'K');
             }
             default -> throw new IllegalArgumentException("Not a row change message: " + messageType);
@@ -141,7 +187,10 @@ final class PgOutputDecoder {
             default -> throw new IllegalArgumentException("Not a row change message: " + messageType);
         };
 
-        return new WalEvent(lsn, table, operation, columns, oldKey);
+        WalEvent event = new WalEvent(lsn, table, operation, columns, oldKey);
+        log.debug("Decoded WalEvent: op={} table={} columns={} oldKey={}",
+                operation, table, columns, oldKey == null ? "none" : oldKey);
+        return event;
     }
 
     /**
@@ -153,30 +202,40 @@ final class PgOutputDecoder {
      */
     private Map<String, Object> readTupleData(ByteBuffer buffer, RelationInfo relation, boolean keyOnly) {
         short columnCount = buffer.getShort();
+        log.debug("TupleData: {} column entries (keyOnly={})", columnCount, keyOnly);
         Map<String, Object> values = new LinkedHashMap<>();
         for (int i = 0; i < columnCount; i++) {
             ColumnInfo column = relation.columns().get(i);
             byte kind = buffer.get();
+            log.debug("  tuple[{}] {} kind='{}'", i, column.name(), (char) kind);
             switch (kind) {
                 case 'n' -> {
                     if (!keyOnly || column.isKey()) {
+                        log.debug("    -> NULL recorded");
                         values.put(column.name(), null);
+                    } else {
+                        log.debug("    -> placeholder NULL dropped (non-key column of a 'K' key tuple)");
                     }
                 }
                 case 'u' -> {
                     // Unchanged TOASTed value: not part of the update, no data sent. Skip it
                     // rather than recording a misleading null.
+                    log.debug("    -> unchanged TOASTed value, skipped (column keeps its old value)");
                 }
                 case 't', 'b' -> {
                     int length = buffer.getInt();
                     byte[] data = new byte[length];
                     buffer.get(data);
                     String text = new String(data, StandardCharsets.UTF_8);
-                    values.put(column.name(), parseValue(text, column.typeOid()));
+                    Object parsed = parseValue(text, column.typeOid());
+                    log.debug("    -> length={} raw=\"{}\" parsed={} ({})",
+                            length, text, parsed, parsed.getClass().getSimpleName());
+                    values.put(column.name(), parsed);
                 }
                 default -> throw new IllegalStateException("Unexpected tuple data kind: " + (char) kind);
             }
         }
+        log.debug("TupleData done: {} values produced", values.size());
         return values;
     }
 
@@ -245,6 +304,24 @@ final class PgOutputDecoder {
             bytes.write(b);
         }
         return bytes.toString(StandardCharsets.UTF_8);
+    }
+
+    /** Hex preview of the remaining (unread) payload, without consuming the buffer. */
+    private static String hexPreview(ByteBuffer buffer) {
+        ByteBuffer view = buffer.duplicate();
+        StringBuilder sb = new StringBuilder();
+        int shown = 0;
+        while (view.hasRemaining() && shown < 32) {
+            if (shown > 0) {
+                sb.append(' ');
+            }
+            sb.append(String.format("%02x", view.get()));
+            shown++;
+        }
+        if (view.hasRemaining()) {
+            sb.append(" ...(").append(view.remaining()).append(" more)");
+        }
+        return sb.toString();
     }
 
     private record ColumnInfo(String name, int typeOid, boolean isKey) {

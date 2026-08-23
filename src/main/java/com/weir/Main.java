@@ -14,10 +14,12 @@ public final class Main {
         log.info("Weir starting");
 
         WeirConfig config = ConfigLoader.load();
-        log.debug("Loaded config: sourceDbUrl={}, kafkaBootstrapServers={}",
-                config.sourceDbUrl(), config.kafkaBootstrapServers());
+        log.debug("Loaded config: sourceDbUrl={}, kafkaBootstrapServers={}, slowConsumerMode={}",
+                config.sourceDbUrl(), config.kafkaBootstrapServers(), config.slowConsumerMode());
 
-        new RawReplicationStreamer(config.sourceDbUrl(), config.sourceDbUser(), config.sourceDbPassword())
+        new RawReplicationStreamer(
+                        config.sourceDbUrl(), config.sourceDbUser(), config.sourceDbPassword(),
+                        config.slowConsumerMode())
                 .run();
     }
 

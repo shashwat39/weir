@@ -18,6 +18,7 @@ class ConfigLoaderTest {
         assertNotNull(config.sourceDbUser());
         assertNotNull(config.sourceDbPassword());
         assertNotNull(config.kafkaBootstrapServers());
+        assertEquals(false, config.slowConsumerMode());
     }
 
     @Test
@@ -30,6 +31,7 @@ class ConfigLoaderTest {
                     SOURCE_DB_USER=testuser
                     SOURCE_DB_PASSWORD=testpass
                     KAFKA_BOOTSTRAP_SERVERS=broker:9092
+                    SLOW_CONSUMER_MODE=true
                     """);
 
             WeirConfig config = ConfigLoader.load(dotEnv);
@@ -38,6 +40,7 @@ class ConfigLoaderTest {
             assertEquals("testuser", config.sourceDbUser());
             assertEquals("testpass", config.sourceDbPassword());
             assertEquals("broker:9092", config.kafkaBootstrapServers());
+            assertEquals(true, config.slowConsumerMode());
         } finally {
             Files.deleteIfExists(dotEnv);
         }
