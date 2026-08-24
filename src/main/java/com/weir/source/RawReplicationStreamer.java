@@ -9,6 +9,7 @@ import java.util.Properties;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.postgresql.PGConnection;
 import org.postgresql.PGProperty;
 import org.postgresql.replication.LogSequenceNumber;
@@ -39,11 +40,24 @@ public final class RawReplicationStreamer {
     private static final int ACK_BATCH_SIZE = 100;
     private static final Duration ACK_INTERVAL = Duration.ofSeconds(10);
 
+    // Ctrl+C shutdown: how long we'll wait for the consumer to drain whatever's already
+    // queued before giving up and exiting non-zero. Keeps shutdown from hanging forever if
+    // the consumer is wedged.
+    private static final Duration MAX_DRAIN_WAIT = Duration.ofSeconds(10);
+    private static final Duration DRAIN_POLL_INTERVAL = Duration.ofMillis(50);
+
     private final String sourceDbUrl;
     private final String sourceDbUser;
     private final String sourceDbPassword;
     private final boolean slowConsumerMode;
     private final PgOutputDecoder decoder = new PgOutputDecoder();
+
+    // Shared with the shutdown hook thread, which runs concurrently with the read loop below.
+    private volatile boolean shuttingDown = false;
+    private volatile PGReplicationStream activeStream;
+    private volatile StubEventProcessor eventProcessor;
+    private volatile String lastLsnSeen = "0/0";
+    private final AtomicLong processedCount = new AtomicLong();
 
     public RawReplicationStreamer(
             String sourceDbUrl, String sourceDbUser, String sourceDbPassword, boolean slowConsumerMode) {
@@ -54,7 +68,8 @@ public final class RawReplicationStreamer {
     }
 
     /**
-     * Runs the read loop until interrupted or the connection fails.
+     * Runs the read loop until interrupted, the connection fails, or a SIGINT-driven shutdown
+     * completes (see {@link #installShutdownHook()}).
      *
      * <p><b>Keepalive/StandbyStatusUpdate design:</b> pgjdbc's {@link PGReplicationStream}
      * does not surface raw {@code PrimaryKeepAliveMessage} frames to application code --
@@ -79,6 +94,8 @@ public final class RawReplicationStreamer {
      * logic, that keeps status updates flowing.
      */
     public void run() throws Exception {
+        installShutdownHook();
+
         Properties props = new Properties();
         PGProperty.USER.set(props, sourceDbUser);
         PGProperty.PASSWORD.set(props, sourceDbPassword);
@@ -87,8 +104,9 @@ public final class RawReplicationStreamer {
         PGProperty.PREFER_QUERY_MODE.set(props, "simple");
 
         BlockingQueue<WalEvent> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
-        Thread processorThread = new Thread(
-                new StubEventProcessor(queue, slowConsumerMode), "wal-event-processor");
+        StubEventProcessor processor = new StubEventProcessor(queue, slowConsumerMode, processedCount);
+        eventProcessor = processor;
+        Thread processorThread = new Thread(processor, "wal-event-processor");
         processorThread.setDaemon(true);
         processorThread.start();
 
@@ -104,15 +122,28 @@ public final class RawReplicationStreamer {
                     .withStatusInterval(10, TimeUnit.SECONDS)
                     .start()) {
 
+                activeStream = stream;
                 log.info("Streaming from slot '{}' (publication '{}'), queueCapacity={}, slowConsumerMode={}",
                         SLOT_NAME, PUBLICATION_NAME, QUEUE_CAPACITY, slowConsumerMode);
 
                 int messagesSinceAck = 0;
                 Instant lastAck = Instant.now();
 
-                while (true) {
-                    ByteBuffer message = stream.read();
+                while (!shuttingDown) {
+                    ByteBuffer message;
+                    try {
+                        message = stream.read();
+                    } catch (Exception e) {
+                        if (shuttingDown) {
+                            // Shutdown hook closed the stream to unblock this read; nothing was
+                            // mid-decode, so there's nothing to finish -- just stop cleanly.
+                            log.debug("Replication stream closed for shutdown: {}", e.toString());
+                            break;
+                        }
+                        throw e;
+                    }
                     LogSequenceNumber receiveLsn = stream.getLastReceiveLSN();
+                    lastLsnSeen = receiveLsn.asString();
 
                     PgOutputDecoder.DecodedMessage decoded = decoder.decode(message, receiveLsn.asString());
                     log.info(decoded.logLine());
@@ -140,7 +171,77 @@ public final class RawReplicationStreamer {
                         lastAck = Instant.now();
                     }
                 }
+
+                if (shuttingDown) {
+                    log.info("WAL reader stopped accepting new messages (shutdown in progress)");
+                }
             }
         }
+    }
+
+    /**
+     * Registers a JVM shutdown hook so Ctrl+C (SIGINT) ends the run cleanly instead of killing
+     * the process mid-stream. This runs on a JVM-managed thread concurrently with the read loop
+     * in {@link #run()}, so all state it touches ({@link #shuttingDown}, {@link #activeStream})
+     * is volatile.
+     *
+     * <p>A shutdown hook (rather than a {@code sun.misc.Signal} handler) is enough here: the
+     * JVM's default SIGINT handling already runs registered shutdown hooks before exiting, and
+     * that's a public, supported API -- no need to install a custom signal handler for a single
+     * signal we're not trying to customize further. The one wrinkle is the exit code: calling
+     * {@code Runtime.exit()} from inside a running shutdown hook blocks forever (shutdown is
+     * already in progress), so once cleanup is done we call {@link Runtime#halt(int)} instead,
+     * which is explicitly documented as safe to call from a shutdown hook and lets us set the
+     * exact code (0 = drained, 1 = drain timed out).
+     */
+    private void installShutdownHook() {
+        Thread hook = new Thread(this::shutdown, "weir-shutdown");
+        Runtime.getRuntime().addShutdownHook(hook);
+    }
+
+    private void shutdown() {
+        Instant start = Instant.now();
+        shuttingDown = true;
+        log.info("Shutdown requested (SIGINT); stopping WAL reader and draining queue (max {}s)",
+                MAX_DRAIN_WAIT.getSeconds());
+
+        // Unblocks a stream.read() the reader thread may be parked in; if it's already past
+        // read() and mid-decode, this has no effect on that in-flight work.
+        PGReplicationStream stream = activeStream;
+        if (stream != null) {
+            try {
+                stream.close();
+            } catch (Exception e) {
+                log.debug("Error closing replication stream during shutdown: {}", e.toString());
+            }
+        }
+
+        boolean drained = awaitDrain(MAX_DRAIN_WAIT);
+        Duration drainDuration = Duration.between(start, Instant.now());
+
+        log.info("Shutdown summary: eventsProcessed={} lastLsn={} drainDurationMs={} drainCompleted={}",
+                processedCount.get(), lastLsnSeen, drainDuration.toMillis(), drained);
+
+        Runtime.getRuntime().halt(drained ? 0 : 1);
+    }
+
+    private boolean awaitDrain(Duration maxWait) {
+        StubEventProcessor processor = eventProcessor;
+        if (processor == null) {
+            return true;
+        }
+        Instant deadline = Instant.now().plus(maxWait);
+        while (!processor.isIdle()) {
+            if (Instant.now().isAfter(deadline)) {
+                return false;
+            }
+            try {
+                Thread.sleep(DRAIN_POLL_INTERVAL.toMillis());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
     }
 }
